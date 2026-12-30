@@ -1,7 +1,10 @@
 //! End-to-end normalization pipeline: option validation, file discovery,
 //! target loudness calculation, parallel processing, and reporting.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use indicatif::{ParallelProgressIterator, ProgressBar};
 use log::{error, info, warn};
@@ -14,7 +17,7 @@ use crate::{
     format::AudioFormat,
     measurement::{LoudnessMeasurements, calculate_target_loudness, measure_single_file_stats},
     options::{NormalizationOptions, validate_options},
-    process::{ProcessedFile, process_single_file},
+    process::{ProcessedFile, output_path_for, process_single_file},
     progress::progress_style,
     report::{
         FileReport, RunReport, build_measure_only_report, file_report_from_processed,
@@ -38,7 +41,29 @@ pub fn normalize_folder_loudness(options: &NormalizationOptions) -> Result<(), E
         info!("No audio files found.");
         return Ok(());
     }
-    info!("Found {} audio files.", all_audio_files.len());
+    let found_count = all_audio_files.len();
+    info!("Found {found_count} audio files.");
+
+    // Colliding inputs are excluded before anything is written.
+    let (all_audio_files, collisions) = if options.measure_only {
+        (all_audio_files, Vec::new())
+    } else {
+        exclude_output_collisions(
+            all_audio_files,
+            &options.input_dir,
+            options.output_dir.as_deref(),
+        )
+    };
+    for collision in &collisions {
+        error!("{collision}");
+    }
+    let collision_count = found_count - all_audio_files.len();
+    if all_audio_files.is_empty() {
+        // Every input was rejected as a collision; nothing was measured or
+        // processed, so there is no report content.
+        info!("No audio files left to process.");
+        return Err(files_failed(&options.input_dir, collision_count));
+    }
 
     // A local pool avoids mutating the global rayon pool; num_threads == 0
     // falls back to rayon's default thread count.
@@ -161,12 +186,12 @@ pub fn normalize_folder_loudness(options: &NormalizationOptions) -> Result<(), E
 
     // 7. Collect outcomes, verify written files, and report final status
     let mut processed: Vec<ProcessedFile> = Vec::with_capacity(results.len());
-    let mut error_count = 0;
+    let mut error_count = collision_count;
     for result in results {
         match result {
             Ok(processed_file) => processed.push(processed_file),
             Err(e) => {
-                error!("Error: {e}"); // Log the detailed error
+                error!("{e}");
                 error_count += 1;
             },
         }
@@ -200,14 +225,73 @@ pub fn normalize_folder_loudness(options: &NormalizationOptions) -> Result<(), E
         info!("Report written to {}", report_path.display());
     }
 
-    if error_count > 0 {
-        Err(Error::Processing {
-            path: options.input_dir.clone(),
-            source: ProcessingError::FilesFailed(error_count),
-        })
-    } else {
-        Ok(())
+    if error_count > 0 { Err(files_failed(&options.input_dir, error_count)) } else { Ok(()) }
+}
+
+fn files_failed(input_dir: &Path, count: usize) -> Error {
+    Error::Processing {
+        path: input_dir.to_path_buf(),
+        source: ProcessingError::FilesFailed(count),
     }
+}
+
+/// Removes the inputs whose output path is shared with another input, so no
+/// written file overwrites another. Inputs without a supported format or a
+/// computable output path are passed through and fail during processing
+/// instead. Returns the remaining inputs in discovery order and one error per
+/// group of colliding inputs, sorted by output path.
+fn exclude_output_collisions(
+    files: Vec<PathBuf>,
+    input_base_dir: &Path,
+    output_base_dir: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<Error>) {
+    // Windows and macOS file systems are case-insensitive by default, so
+    // `Song.flac` and `song.wav` share the output `song.wav`. Full Unicode
+    // lowercase only approximates the filesystem fold tables; ASCII paths fold
+    // exactly, rare non-ASCII names may be merged or missed.
+    const CASE_FOLD: bool = cfg!(any(windows, target_os = "macos"));
+
+    // Keyed by the folded output path; the value keeps the original output
+    // path for reporting and the inputs mapped to it in discovery order.
+    let mut groups: HashMap<PathBuf, (PathBuf, Vec<PathBuf>)> = HashMap::new();
+    for path in &files {
+        let Some(format) = AudioFormat::from_path(path) else {
+            continue;
+        };
+        let Ok(output) = output_path_for(path, format, input_base_dir, output_base_dir) else {
+            continue;
+        };
+        let key = if CASE_FOLD {
+            PathBuf::from(output.to_string_lossy().to_lowercase())
+        } else {
+            output.clone()
+        };
+        groups
+            .entry(key)
+            .or_insert_with(|| (output.clone(), Vec::new()))
+            .1
+            .push(path.clone());
+    }
+
+    let mut collisions: Vec<(PathBuf, Vec<PathBuf>)> = groups
+        .into_values()
+        .filter(|(_, inputs)| inputs.len() > 1)
+        .collect();
+    collisions.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let excluded: HashSet<PathBuf> = collisions
+        .iter()
+        .flat_map(|(_, inputs)| inputs.iter().cloned())
+        .collect();
+    let remaining = files
+        .into_iter()
+        .filter(|path| !excluded.contains(path))
+        .collect();
+    let collisions = collisions
+        .into_iter()
+        .map(|(output, inputs)| Error::OutputCollision { output, inputs })
+        .collect();
+    (remaining, collisions)
 }
 
 /// Measures the given files in parallel, warning about failures.
@@ -257,4 +341,110 @@ fn find_audio_files(input_dir: impl AsRef<Path>) -> Vec<PathBuf> {
         }
     }
     audio_files
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::exclude_output_collisions;
+
+    /// Runs collision exclusion over `names` in discovery order and returns
+    /// the remaining inputs and the rendered collision errors.
+    fn split_collisions(
+        input: &Path,
+        output: Option<&Path>,
+        names: &[&str],
+    ) -> (Vec<PathBuf>, Vec<String>) {
+        let files: Vec<PathBuf> = names.iter().map(|name| input.join(name)).collect();
+        let (remaining, collisions) = exclude_output_collisions(files, input, output);
+        (
+            remaining,
+            collisions.iter().map(ToString::to_string).collect(),
+        )
+    }
+
+    /// Expected collision error of one group; `names` in group order.
+    fn collision_message(input: &Path, output: &Path, names: &[&str]) -> String {
+        let inputs = names
+            .iter()
+            .map(|name| input.join(name).display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Output collision: {inputs} are all written to {}",
+            output.display()
+        )
+    }
+
+    #[test]
+    fn flac_conversion_collides_with_wav_in_output_dir() {
+        let (remaining, messages) = split_collisions(Path::new("/in"), Some(Path::new("/out")), &[
+            "song.wav",
+            "song.flac",
+            "song.ogg",
+            "other.mp3",
+        ]);
+        let output = Path::new("/out").join("song.wav");
+        let expected = collision_message(Path::new("/in"), &output, &["song.wav", "song.flac"]);
+        assert_eq!(messages, [expected]);
+        assert_eq!(remaining, [
+            Path::new("/in").join("song.ogg"),
+            Path::new("/in").join("other.mp3"),
+        ]);
+    }
+
+    #[test]
+    fn flac_conversion_collides_with_wav_input_in_place() {
+        let (remaining, messages) = split_collisions(Path::new("/in"), None, &[
+            "song.wav",
+            "song.flac",
+            "song.ogg",
+            "other.mp3",
+        ]);
+        let output = Path::new("/in").join("song.wav");
+        let expected = collision_message(Path::new("/in"), &output, &["song.wav", "song.flac"]);
+        assert_eq!(messages, [expected]);
+        assert_eq!(remaining, [
+            Path::new("/in").join("song.ogg"),
+            Path::new("/in").join("other.mp3"),
+        ]);
+    }
+
+    #[test]
+    fn collision_groups_are_sorted_by_output_path() {
+        let (remaining, messages) = split_collisions(Path::new("/in"), Some(Path::new("/out")), &[
+            "song.wav",
+            "song.flac",
+            "keep.ogg",
+            "other.mp3",
+            "other.flac",
+        ]);
+        let expected = [
+            collision_message(Path::new("/in"), &Path::new("/out").join("other.wav"), &[
+                "other.mp3",
+                "other.flac",
+            ]),
+            collision_message(Path::new("/in"), &Path::new("/out").join("song.wav"), &[
+                "song.wav",
+                "song.flac",
+            ]),
+        ];
+        assert_eq!(messages, expected);
+        assert_eq!(remaining, [Path::new("/in").join("keep.ogg")]);
+    }
+
+    /// The case-insensitive fold is active on Windows and macOS only.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn case_variant_outputs_collide() {
+        let (remaining, messages) = split_collisions(Path::new("/in"), Some(Path::new("/out")), &[
+            "Song.flac",
+            "song.wav",
+        ]);
+        let output = Path::new("/out").join("Song.wav");
+        let expected = collision_message(Path::new("/in"), &output, &["Song.flac", "song.wav"]);
+        assert_eq!(messages, [expected]);
+        assert_eq!(remaining, Vec::<PathBuf>::new());
+    }
 }

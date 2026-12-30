@@ -9,7 +9,7 @@ use crate::decode::SourceSampleFormat;
 
 /// Represents a supported audio file format. The strum serialization of each
 /// variant is the corresponding file extension.
-#[derive(Debug, PartialEq, Display, Clone, EnumIter)]
+#[derive(Debug, PartialEq, Display, Clone, Copy, EnumIter)]
 #[strum(serialize_all = "camelCase")]
 pub enum AudioFormat {
     Wav,

@@ -139,27 +139,17 @@ pub fn process_single_file(
     // --- PROCESSING & SAVING ---
 
     // Determine output path
-    let mut output_path = match output_base_dir.as_ref() {
-        Some(obd) => {
-            let relative_path =
-                diff_paths(input_path, input_base_dir).ok_or_else(|| Error::Io {
-                    path: input_path.to_path_buf(),
-                    source: std::io::Error::other("Failed to calculate relative path"),
-                })?;
-            obd.as_ref().join(relative_path)
-        },
-        None => input_path.to_path_buf(),
-    };
-
-    // For non-WAV formats that will be converted, change the extension.
-    if !matches!(file_format, AudioFormat::Wav | AudioFormat::Ogg) {
-        output_path.set_extension("wav");
-        if output_base_dir.is_none() {
-            warn!(
-                "In-place mode: {file_name_str} is converted to WAV, but the original file is \
-                 kept unnormalized and will be processed again on the next run."
-            );
-        }
+    let output_path = output_path_for(
+        input_path,
+        file_format,
+        input_base_dir.as_ref(),
+        output_base_dir.as_ref().map(AsRef::as_ref),
+    )?;
+    if output_base_dir.is_none() && !matches!(file_format, AudioFormat::Wav | AudioFormat::Ogg) {
+        warn!(
+            "In-place mode: {file_name_str} is converted to WAV, but the original file is kept \
+             unnormalized and will be processed again on the next run."
+        );
     }
 
     // Ensure parent directory exists
@@ -171,7 +161,7 @@ pub fn process_single_file(
     }
 
     // Decode, apply final gain, and save in a streaming manner
-    decode_apply_gain_and_save(input_path, &output_path, &file_format, gain.linear, encode)?;
+    decode_apply_gain_and_save(input_path, &output_path, file_format, gain.linear, encode)?;
 
     debug!(
         "Successfully wrote normalized file to {}",
@@ -186,6 +176,33 @@ pub fn process_single_file(
     })
 }
 
+/// Path the normalized copy of `input_path` is written to: the same relative
+/// location under `output_base_dir`, or the input itself in in-place mode.
+/// Inputs other than WAV and OGG are saved as WAV, so their extension becomes
+/// `.wav`.
+pub(crate) fn output_path_for(
+    input_path: &Path,
+    file_format: AudioFormat,
+    input_base_dir: &Path,
+    output_base_dir: Option<&Path>,
+) -> Result<PathBuf, Error> {
+    let mut output_path = match output_base_dir {
+        Some(base) => {
+            let relative_path =
+                diff_paths(input_path, input_base_dir).ok_or_else(|| Error::Io {
+                    path: input_path.to_path_buf(),
+                    source: std::io::Error::other("Failed to calculate relative path"),
+                })?;
+            base.join(relative_path)
+        },
+        None => input_path.to_path_buf(),
+    };
+    if !matches!(file_format, AudioFormat::Wav | AudioFormat::Ogg) {
+        output_path.set_extension("wav");
+    }
+    Ok(output_path)
+}
+
 /// Decodes the audio file again, applies the final calculated gain, and saves
 /// the result. The output is written to a temporary file first and atomically
 /// renamed into place, so even an in-place overwrite never truncates the input
@@ -193,7 +210,7 @@ pub fn process_single_file(
 fn decode_apply_gain_and_save(
     input_path: &Path,
     output_path: &Path,
-    file_format: &AudioFormat,
+    file_format: AudioFormat,
     final_linear_gain: f64,
     encode: &EncodeConfig,
 ) -> Result<(), Error> {
