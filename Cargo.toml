@@ -27,7 +27,7 @@ pathdiff     = "0.2"
 rand         = "0.10"
 rayon        = "1.12"
 serde_json   = "1"
-spdlog-rs    = { version = "0.5", features = ["flexible-string", "log"], optional = true }
+spdlog-rs    = { version = "0.6", features = ["flexible-string", "log"], optional = true }
 strum        = "0.28"
 strum_macros = "0.28"
 symphonia    = { version = "0.6", features = ["all-codecs", "all-formats"] }
