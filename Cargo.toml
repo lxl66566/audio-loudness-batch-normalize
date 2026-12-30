@@ -1,6 +1,6 @@
 [package]
 name        = "audio-loudness-batch-normalize"
-version     = "0.4.0"
+version     = "0.4.1"
 edition     = "2024"
 description = "Easy to use audio loudness batch normalization tool using EBU R128 and RMS"
 readme      = "README.md"
