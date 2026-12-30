@@ -85,4 +85,9 @@ pub enum Error {
     },
     #[error("Invalid options: {0}")]
     InvalidOptions(String),
+    #[error("Output collision: {} are all written to {}", .inputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "), .output.display())]
+    OutputCollision {
+        output: PathBuf,
+        inputs: Vec<PathBuf>,
+    },
 }
